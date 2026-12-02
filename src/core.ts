@@ -3,6 +3,7 @@
  * 所有逻辑跑在插件宿主上下文（rootCtx），操作的是 DSH 真实的会话与 agent 注册表。
  */
 import { randomUUID } from 'node:crypto'
+import { stat } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -30,14 +31,37 @@ export interface LiveAgentLike {
   }
 }
 
+export interface BridgeSessionError {
+  seq: number
+  time: number
+  source: 'turn/end' | 'assistant/attempt' | 'compaction/end' | 'command/done'
+  message: string
+  turn?: number
+  code?: string
+  status?: number
+}
+
+export interface BridgeModelSelection {
+  provider: string
+  model: string
+  reasoningEffort?: string
+}
+
 export interface BridgeMessageRow {
   seq: number
   time: number
-  role: 'user' | 'assistant'
+  role: 'user' | 'assistant' | 'error' | 'tool'
   text?: string
   reasoning?: string
   images: number
   toolCalls?: string[]
+  errorSource?: BridgeSessionError['source']
+  errorCode?: string
+  errorStatus?: number
+  toolPhase?: 'call' | 'result'
+  toolName?: string
+  toolCallId?: string
+  toolIsError?: boolean
 }
 
 export interface BridgeWaitResult {
@@ -53,6 +77,8 @@ export interface BridgeWaitResult {
   stale: boolean
   aborted: boolean
   waitedMs: number
+  /** 等待期间若目标轮以错误结束（无新文本回复），立即短路返回该结构化错误。 */
+  error?: BridgeSessionError
 }
 
 export interface BridgeFindItem {
@@ -188,11 +214,178 @@ function toolNamesOf(toolCalls: unknown): string[] {
   return names
 }
 
-/** 折叠会话事件日志为可读消息行（跳过非 user 来源与空消息）。 */
-export function foldMessages(events: readonly SessionEvent[]): BridgeMessageRow[] {
+/**
+ * 从单条会话事件中提取结构化宿主/模型/命令错误（无错误返回 null）。
+ *
+ * 覆盖 DSH 四类不会产出 `assistant/message` 的失败落点：
+ *  1. `turn/end` (`data.reason.kind === 'error'`, 携带 `LlmFailure`)；
+ *  2. `assistant/attempt` (`stream` 末尾 `finish.reason.kind === 'error'`)；
+ *  3. `compaction/end` (`data.error` 非空字符串，例如 `/compact` 撞上轮次上限)；
+ *  4. `command/done` (`data.kind === 'error'`, 斜杠命令执行报错)。
+ *
+ * 严格保持 lossless JSON：任何缺省可选字段一律不写入对象，绝不赋 `undefined`。
+ */
+export function extractEventError(event: SessionEvent): BridgeSessionError | null {
+  const type = event.type as string
+  const data = event.data as Record<string, unknown> | null | undefined
+  if (data === null || data === undefined || typeof data !== 'object') return null
+
+  if (type === 'turn/end') {
+    const reason = data.reason as { kind?: unknown; error?: unknown } | null | undefined
+    if (reason !== null && reason !== undefined && typeof reason === 'object' && reason.kind === 'error') {
+      const err = reason.error as { message?: unknown; code?: unknown; status?: unknown } | null | undefined
+      const msg = typeof err?.message === 'string' && err.message.trim() !== '' ? err.message.trim() : 'turn ended with an unspecified error'
+      return {
+        seq: event.seq,
+        time: event.time,
+        source: 'turn/end',
+        message: msg,
+        ...(typeof data.turn === 'number' ? { turn: data.turn } : {}),
+        ...(typeof err?.code === 'string' && err.code !== '' ? { code: err.code } : {}),
+        ...(typeof err?.status === 'number' && Number.isFinite(err.status) ? { status: err.status } : {}),
+      }
+    }
+    return null
+  }
+
+  if (type === 'assistant/attempt') {
+    if (!Array.isArray(data.stream)) return null
+    for (let i = data.stream.length - 1; i >= 0; i -= 1) {
+      const rec = data.stream[i] as { type?: unknown; chunk?: unknown } | null | undefined
+      if (rec === null || rec === undefined || typeof rec !== 'object' || rec.type !== 'chunk') continue
+      const chunk = rec.chunk as { type?: unknown; reason?: unknown } | null | undefined
+      if (chunk === null || chunk === undefined || typeof chunk !== 'object' || chunk.type !== 'finish') continue
+      const reason = chunk.reason as { kind?: unknown; failure?: unknown } | null | undefined
+      if (reason !== null && reason !== undefined && typeof reason === 'object' && reason.kind === 'error') {
+        const failure = reason.failure as { message?: unknown; code?: unknown; status?: unknown } | null | undefined
+        const msg = typeof failure?.message === 'string' && failure.message.trim() !== '' ? failure.message.trim() : 'assistant attempt failed'
+        return {
+          seq: event.seq,
+          time: event.time,
+          source: 'assistant/attempt',
+          message: msg,
+          ...(typeof data.turn === 'number' ? { turn: data.turn } : {}),
+          ...(typeof failure?.code === 'string' && failure.code !== '' ? { code: failure.code } : {}),
+          ...(typeof failure?.status === 'number' && Number.isFinite(failure.status) ? { status: failure.status } : {}),
+        }
+      }
+    }
+    return null
+  }
+
+  if (type === 'compaction/end') {
+    if (typeof data.error === 'string' && data.error.trim() !== '') {
+      return {
+        seq: event.seq,
+        time: event.time,
+        source: 'compaction/end',
+        message: data.error.trim(),
+        ...(typeof data.turn === 'number' ? { turn: data.turn } : {}),
+      }
+    }
+    return null
+  }
+
+  if (type === 'command/done') {
+    if (data.kind === 'error' && typeof data.text === 'string' && data.text.trim() !== '') {
+      return {
+        seq: event.seq,
+        time: event.time,
+        source: 'command/done',
+        message: data.text.trim(),
+      }
+    }
+    return null
+  }
+
+  return null
+}
+
+function errorToMessageRow(err: BridgeSessionError): BridgeMessageRow {
+  return {
+    seq: err.seq,
+    time: err.time,
+    role: 'error',
+    text: err.message,
+    images: 0,
+    errorSource: err.source,
+    ...(err.code === undefined ? {} : { errorCode: err.code }),
+    ...(err.status === undefined ? {} : { errorStatus: err.status }),
+  }
+}
+
+export interface FoldMessagesOptions {
+  /** 为 true 时把 `tool/call` 的调用参数与 `tool/result` 的返回摘要一并折叠为 `role: 'tool'` 行。 */
+  includeTools?: boolean
+  /** 单条工具参数或返回摘要的最大保留字符数（默认 1500，防大文件撑爆上下文）。 */
+  maxToolChars?: number
+}
+
+const DEFAULT_MAX_TOOL_CHARS = 1500
+
+/**
+ * 提取会话最近生效的模型路由（live agent 优先读 `agent.model.current()`，
+ * 否则倒序扫描日志里的 `model/selection` 与 `request/header`）。
+ */
+export function extractModelSelection(
+  events: readonly SessionEvent[],
+  liveAgent?: LiveAgentLike,
+): BridgeModelSelection | undefined {
+  const liveModel = (liveAgent as unknown as { model?: { current?: () => unknown } } | undefined)?.model
+  if (liveModel !== undefined && typeof liveModel.current === 'function') {
+    try {
+      const cur = liveModel.current() as { provider?: unknown; model?: unknown; reasoningEffort?: unknown } | undefined
+      if (cur !== undefined && typeof cur.provider === 'string' && cur.provider !== '' && typeof cur.model === 'string' && cur.model !== '') {
+        return {
+          provider: cur.provider,
+          model: cur.model,
+          ...(typeof cur.reasoningEffort === 'string' && cur.reasoningEffort !== '' ? { reasoningEffort: cur.reasoningEffort } : {}),
+        }
+      }
+    } catch {
+      // 回落到事件日志扫描。
+    }
+  }
   const list = asEventList(events)
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const ev = list[i]
+    if (ev === undefined) continue
+    const type = ev.type as string
+    if (type === 'model/selection') {
+      const d = ev.data as { provider?: unknown; model?: unknown; reasoningEffort?: unknown } | null | undefined
+      if (typeof d?.provider === 'string' && d.provider !== '' && typeof d.model === 'string' && d.model !== '') {
+        return {
+          provider: d.provider,
+          model: d.model,
+          ...(typeof d.reasoningEffort === 'string' && d.reasoningEffort !== '' ? { reasoningEffort: d.reasoningEffort } : {}),
+        }
+      }
+    } else if (type === 'request/header') {
+      const cfg = (ev.data as { header?: { config?: { provider?: unknown; model?: unknown; reasoningEffort?: unknown } } } | null | undefined)?.header?.config
+      if (typeof cfg?.provider === 'string' && cfg.provider !== '' && typeof cfg.model === 'string' && cfg.model !== '') {
+        return {
+          provider: cfg.provider,
+          model: cfg.model,
+          ...(typeof cfg.reasoningEffort === 'string' && cfg.reasoningEffort !== '' ? { reasoningEffort: cfg.reasoningEffort } : {}),
+        }
+      }
+    }
+  }
+  return undefined
+}
+
+/** 折叠会话事件日志为可读消息行（含 user / assistant / 报错行，可选展开 tool 调用与结果详情）。 */
+export function foldMessages(events: readonly SessionEvent[], options?: FoldMessagesOptions): BridgeMessageRow[] {
+  const list = asEventList(events)
+  const includeTools = options?.includeTools === true
+  const maxToolChars =
+    typeof options?.maxToolChars === 'number' && Number.isFinite(options.maxToolChars) && options.maxToolChars >= 80
+      ? Math.min(Math.floor(options.maxToolChars), 20_000)
+      : DEFAULT_MAX_TOOL_CHARS
+  const toolNamesById = new Map<string, string>()
   const rows: BridgeMessageRow[] = []
   for (const event of list) {
+    const evType = event.type as string
     if (event.type === 'user/message') {
       const source = (event.data as { source?: { kind?: string } }).source
       if (source !== undefined && source.kind !== 'user') continue
@@ -213,6 +406,62 @@ export function foldMessages(events: readonly SessionEvent[]): BridgeMessageRow[
       if (reasoning !== undefined) row.reasoning = reasoning
       if (toolCalls.length > 0) row.toolCalls = toolCalls
       rows.push(row)
+    } else if (includeTools && evType === 'tool/call') {
+      const d = event.data as { callId?: unknown; name?: unknown; arguments?: unknown } | null | undefined
+      const callId = typeof d?.callId === 'string' ? d.callId : ''
+      const name = typeof d?.name === 'string' ? d.name : ''
+      if (callId !== '' && name !== '') toolNamesById.set(callId, name)
+      const rawArgs = typeof d?.arguments === 'string' ? d.arguments : (d?.arguments !== undefined ? JSON.stringify(d.arguments) : '')
+      rows.push({
+        seq: event.seq,
+        time: event.time,
+        role: 'tool',
+        images: 0,
+        toolPhase: 'call',
+        ...(name === '' ? {} : { toolName: name }),
+        ...(callId === '' ? {} : { toolCallId: callId }),
+        ...(rawArgs === '' ? {} : { text: clipText(rawArgs, maxToolChars) }),
+      })
+    } else if (includeTools && evType === 'tool/result') {
+      const d = event.data as {
+        message?: { toolCallId?: unknown; isError?: unknown; content?: unknown }
+        error?: { name?: unknown; code?: unknown; reason?: unknown }
+      } | null | undefined
+      const msg = d?.message
+      const callId = typeof msg?.toolCallId === 'string' ? msg.toolCallId : ''
+      const name = callId !== '' ? toolNamesById.get(callId) : undefined
+      const isErr = msg?.isError === true || d?.error !== undefined
+      const contentText = blockText(msg?.content)
+      const errReason = typeof d?.error?.reason === 'string' && d.error.reason !== '' ? d.error.reason : undefined
+      const body = contentText ?? errReason
+      rows.push({
+        seq: event.seq,
+        time: event.time,
+        role: 'tool',
+        images: countImages(msg?.content),
+        toolPhase: 'result',
+        ...(name === undefined ? {} : { toolName: name }),
+        ...(callId === '' ? {} : { toolCallId: callId }),
+        ...(isErr ? { toolIsError: true } : {}),
+        ...(body === undefined ? {} : { text: clipText(body, maxToolChars) }),
+      })
+    } else {
+      const err = extractEventError(event)
+      if (err === null) continue
+      // 同一轮模型请求彻底失败时，DSH 先写 `assistant/attempt` 再紧接写同文 `turn/end`；
+      // 合并替换成权威的 `turn/end` 行，既保留尚未收尾时的重试报错，又避免日志连出两条重复报错。
+      const prev = rows[rows.length - 1]
+      if (
+        err.source === 'turn/end' &&
+        prev !== undefined &&
+        prev.role === 'error' &&
+        prev.errorSource === 'assistant/attempt' &&
+        prev.text === err.message
+      ) {
+        rows[rows.length - 1] = errorToMessageRow(err)
+      } else {
+        rows.push(errorToMessageRow(err))
+      }
     }
   }
   return rows
@@ -228,17 +477,51 @@ export interface BridgeSegment {
   reasoning?: string
   toolCalls: string[]
   openTurn: boolean
+  error?: BridgeSessionError
 }
 
-/** 按已完成输出段落折叠事件日志：每个 assistant/message 割一段，返回 sinceSeq 后的所有段落（事件序）。 */
+/** 按已完成输出段落折叠事件日志：每个 assistant/message 或失败闭合事件割一段，返回 sinceSeq 后的所有段落（事件序）。 */
 export function segmentsSince(events: readonly SessionEvent[], sinceSeq = 0): BridgeSegment[] {
   const list = asEventList(events)
   const out: BridgeSegment[] = []
   let openTurn = false
   for (const event of list) {
     if (event.type === 'turn/start') { openTurn = true; continue }
-    if (event.type === 'turn/end') { openTurn = false; continue }
-    if (event.type !== 'assistant/message') continue
+    if (event.type === 'turn/end') {
+      openTurn = false
+      if (event.seq > sinceSeq) {
+        const err = extractEventError(event)
+        if (err !== null) {
+          out.push({
+            seq: event.seq,
+            time: event.time,
+            turn: err.turn ?? 0,
+            step: 0,
+            toolCalls: [],
+            openTurn: false,
+            error: err,
+          })
+        }
+      }
+      continue
+    }
+    if (event.type !== 'assistant/message') {
+      if (event.seq > sinceSeq && ((event.type as string) === 'compaction/end' || (event.type as string) === 'command/done')) {
+        const err = extractEventError(event)
+        if (err !== null) {
+          out.push({
+            seq: event.seq,
+            time: event.time,
+            turn: err.turn ?? 0,
+            step: 0,
+            toolCalls: [],
+            openTurn,
+            error: err,
+          })
+        }
+      }
+      continue
+    }
     if (event.seq <= sinceSeq) continue
     const message = event.data.message as { content?: unknown; reasoning?: unknown; toolCalls?: unknown } | null
     const text = message === null ? undefined : blockText(message.content)
@@ -452,64 +735,92 @@ export async function waitForReply(opts: WaitForReplyOptions): Promise<BridgeWai
   let latest: BridgeMessageRow | null = null
   let textReply: BridgeMessageRow | null = null
   let segment: BridgeSegment | null = null
+  let terminalError: BridgeSessionError | null = null
   let turnEnded = false
   for (;;) {
     if (opts.signal !== undefined && opts.signal.aborted) break
     const events = sessionEvents(opts.session)
+    latest = null
+    textReply = null
+    terminalError = null
     for (const row of foldMessages(events)) {
       if (row.seq <= opts.baselineSeq || row.role !== 'assistant') continue
       if (latest === null || row.seq > latest.seq) latest = row
       if (row.text !== undefined && (textReply === null || row.seq > textReply.seq)) textReply = row
+    }
+    let openTurnAfterBaseline = false
+    for (const event of events) {
+      if (event.seq <= opts.baselineSeq) continue
+      if (event.type === 'turn/start') openTurnAfterBaseline = true
+      if (event.type === 'turn/end') {
+        openTurnAfterBaseline = false
+        turnEnded = true
+      }
+      const err = extractEventError(event)
+      if (err !== null && err.source !== 'assistant/attempt') {
+        terminalError = err
+      }
+    }
+    // 若后续新轮次成功产出了更新的文本回复，旧错误不再阻塞。
+    if (terminalError !== null && textReply !== null && textReply.seq > terminalError.seq) {
+      terminalError = null
     }
     if (waitForSegment) {
       const seg = latestSegmentSince(events, opts.baselineSeq)
       if (seg !== null && (segment === null || seg.seq > segment.seq)) segment = seg
     }
     if (requireTurnEnd && latest !== null) {
+      turnEnded = false
       for (const event of events) {
         if (event.seq > latest.seq && event.type === 'turn/end') { turnEnded = true; break }
       }
     }
     let done: boolean
-    if (requireTurnEnd) done = latest !== null && turnEnded
+    if (terminalError !== null && !openTurnAfterBaseline) done = true
+    else if (requireTurnEnd) done = latest !== null && turnEnded
     else if (waitForSegment) done = segment !== null
     else done = textReply !== null
     if (done) break
     if (Date.now() >= deadline) break
     await sleep(100)
   }
-  // 等待窗口内是否观察到新输出（即 done 条件是否达成）：用于 timedOut / stale 判定。
-  const observedNew = waitForSegment ? segment !== null : textReply !== null
-  const sawNewRow = latest !== null
-  // 零新输出时回落既有内容；回落扫描限定 seq <= baselineSeq，保证 stale 不变式成立，
-  // 也不会把"其实算新"的内容标成 stale。
+  const hasTerminalError = terminalError !== null
+  // 等待窗口内是否观察到新输出（或本轮明确以错误终止）：用于 timedOut / stale 判定。
+  const observedNew = waitForSegment ? segment !== null : (textReply !== null || hasTerminalError)
+  const sawNewRow = latest !== null || hasTerminalError
+  // 零新输出且无新报错时回落既有内容；若本轮是报错退出则不返回旧回复误导调用方。
   let stale = false
-  if (waitForSegment) {
-    if (segment === null) {
-      const prev = lastSegmentUpTo(sessionEvents(opts.session), opts.baselineSeq)
-      if (prev !== null) { segment = prev; stale = true }
+  if (!hasTerminalError) {
+    if (waitForSegment) {
+      if (segment === null) {
+        const prev = lastSegmentUpTo(sessionEvents(opts.session), opts.baselineSeq)
+        if (prev !== null) { segment = prev; stale = true }
+      }
+    } else if (textReply === null) {
+      const prev = lastTextRowUpTo(foldMessages(sessionEvents(opts.session)), opts.baselineSeq)
+      if (prev !== null) { textReply = prev; stale = true }
     }
-  } else if (textReply === null) {
-    const prev = lastTextRowUpTo(foldMessages(sessionEvents(opts.session)), opts.baselineSeq)
-    if (prev !== null) { textReply = prev; stale = true }
   }
-  // 段落模式返回该段（把 reasoning 并进返回行，便于“按段落读思维链”）；否则返回最新文本行。
+  // 段落模式返回该段（把 reasoning / error 并进返回行）；否则返回最新文本行。
   const message: BridgeMessageRow | null = waitForSegment && segment !== null ? {
-    seq: segment.seq, time: segment.time, role: 'assistant', images: 0,
-    ...(segment.text !== undefined ? { text: segment.text } : {}),
+    seq: segment.seq, time: segment.time, role: segment.error !== undefined ? 'error' : 'assistant', images: 0,
+    ...(segment.text !== undefined ? { text: segment.text } : (segment.error !== undefined ? { text: segment.error.message } : {})),
     ...(segment.reasoning !== undefined ? { reasoning: segment.reasoning } : {}),
     ...(segment.toolCalls.length > 0 ? { toolCalls: segment.toolCalls } : {}),
+    ...(segment.error !== undefined ? { errorSource: segment.error.source } : {}),
+    ...(segment.error?.code !== undefined ? { errorCode: segment.error.code } : {}),
+    ...(segment.error?.status !== undefined ? { errorStatus: segment.error.status } : {}),
   } : textReply
   return {
     message,
-    seq: message === null ? opts.baselineSeq : message.seq,
+    seq: message !== null ? message.seq : (terminalError !== null ? terminalError.seq : opts.baselineSeq),
     turnEnded,
-    // done 条件未达成即超时。requireTurnEnd 下"连新行都没出现"同样算超时
-    // （旧写法 latest !== null && !turnEnded 会把这种情况误报为未超时）。
-    timedOut: requireTurnEnd ? !(sawNewRow && turnEnded) : !observedNew,
+    // done 条件未达成即超时；本轮明确报错闭合时 timedOut=false 并附带 error。
+    timedOut: hasTerminalError ? false : (requireTurnEnd ? !(sawNewRow && turnEnded) : !observedNew),
     stale,
     aborted: opts.signal !== undefined && opts.signal.aborted,
     waitedMs: Date.now() - started,
+    ...(terminalError === null ? {} : { error: terminalError }),
   }
 }
 
@@ -578,13 +889,33 @@ export function workspaceByPath(ctx: Context, cwd: string | undefined): string |
  * 未分组，与 workspace 的既有语义一致；attach 失败只告警、不阻断会话本身。
  * @returns 会话所属 workspace id，无可归属时 undefined。
  */
-export async function attachSessionToWorkspace(ctx: Context, sessionId: SessionId, cwd: string | undefined): Promise<string | undefined> {
+export async function attachSessionToWorkspace(
+  ctx: Context,
+  sessionId: SessionId,
+  cwd: string | undefined,
+  options?: { ensureWorkspace?: boolean },
+): Promise<string | undefined> {
   if (cwd === undefined || cwd === '') return undefined
   let workspace: Workspace | undefined
   try {
     workspace = await ctx.workspaceRegistry.resolveByPath(cwd)
   } catch {
     workspace = undefined
+  }
+  if (workspace === undefined && options?.ensureWorkspace === true) {
+    const registryWithCreate = ctx.workspaceRegistry as unknown as {
+      create?: (dirPath: string, title?: string) => Promise<Workspace>
+    }
+    if (typeof registryWithCreate.create === 'function') {
+      try {
+        const info = await stat(cwd)
+        if (info.isDirectory()) {
+          workspace = await registryWithCreate.create(cwd)
+        }
+      } catch {
+        workspace = undefined
+      }
+    }
   }
   if (workspace === undefined) return undefined
   try {
@@ -620,6 +951,12 @@ export interface BridgeStatusSnapshot {
   openTurn: boolean
   /** 最新 turn 编号（0 = 尚未开始第一轮）。 */
   lastTurn: number
+  /** 最近一次闭合 turn 的结果类型（completed / error / aborted / max-tokens / blocked / interrupted）。 */
+  lastTurnOutcome?: string
+  /** 当前尾部未解除的错误（若后续新轮正常产出回复或 completed 则自动清除）。 */
+  lastError?: BridgeSessionError
+  /** 当前生效或最后一次记录的模型选择。 */
+  modelSelection?: BridgeModelSelection
   /** 最近一次事件时间戳（无事件为 null）；用于卡住检测。 */
   lastActivityAt: number | null
   /** 距最近一次事件已过去多少毫秒（now - lastActivityAt）。 */
@@ -652,13 +989,34 @@ export function statusSnapshot(ctx: Context, agent: LiveAgentLike): BridgeStatus
   let lastActivityAt: number | null = null
   let lastTurn = 0
   let openTurn = false
+  let lastTurnOutcome: string | undefined
+  let lastError: BridgeSessionError | undefined
   for (const event of events) {
     if (event.type === 'turn/start' || event.type === 'turn/end') {
       const turn = (event.data as { turn?: number } | null)?.turn
       if (typeof turn === 'number' && turn > 0) lastTurn = turn
     }
-    if (event.type === 'turn/start') openTurn = true
-    if (event.type === 'turn/end') openTurn = false
+    if (event.type === 'turn/start') {
+      openTurn = true
+    }
+    if (event.type === 'turn/end') {
+      openTurn = false
+      const reasonKind = (event.data as { reason?: { kind?: unknown } } | null)?.reason?.kind
+      if (typeof reasonKind === 'string' && reasonKind !== '') {
+        lastTurnOutcome = reasonKind
+        if (reasonKind === 'completed') lastError = undefined
+      }
+    }
+    if (event.type === 'assistant/message') {
+      const msg = (event.data as { message?: { content?: unknown } } | null)?.message
+      if (msg !== undefined && msg !== null && blockText(msg.content) !== undefined) {
+        lastError = undefined
+      }
+    }
+    const err = extractEventError(event)
+    if (err !== null) {
+      lastError = err
+    }
     if (event.time > (lastActivityAt ?? 0)) lastActivityAt = event.time
   }
   const recent = rows.slice(-8)
@@ -675,6 +1033,7 @@ export function statusSnapshot(ctx: Context, agent: LiveAgentLike): BridgeStatus
   const live = liveReasoningSnapshot(events)
   const liveReasoning = live !== null && live.reasoning !== '' ? live.reasoning : undefined
   const reasoningTail = reasoningTailOf(liveReasoning, lastReasoning)
+  const modelSelection = extractModelSelection(events, agent)
   const inbox = agent.inbox
   const cwd = agent.session.header.cwd
   const title = titleOf(events)
@@ -691,6 +1050,9 @@ export function statusSnapshot(ctx: Context, agent: LiveAgentLike): BridgeStatus
     ...(workspaceByPath(ctx, cwd) === undefined ? {} : { workspaceId: workspaceByPath(ctx, cwd) }),
     openTurn,
     lastTurn,
+    ...(lastTurnOutcome === undefined ? {} : { lastTurnOutcome }),
+    ...(lastError === undefined ? {} : { lastError }),
+    ...(modelSelection === undefined ? {} : { modelSelection }),
     lastActivityAt,
     stalledMs: lastActivityAt === null ? null : Date.now() - lastActivityAt,
     // 双兼容：0.1.2 用 hasPending getter；0.1.5 起只有 nextTurn/nextStep 数组。
@@ -703,6 +1065,36 @@ export function statusSnapshot(ctx: Context, agent: LiveAgentLike): BridgeStatus
     ...(reasoningTail === undefined ? {} : { reasoningTail }),
     messageCount: rows.length,
     recent,
+  }
+}
+
+/**
+ * 为持久化（离线）会话构建只读状态快照，供外部编排器免唤醒检查 `lastError` / `lastTurnOutcome` / `modelSelection`。
+ */
+export function offlineStatusSnapshot(
+  ctx: Context,
+  sessionId: string,
+  events: readonly SessionEvent[],
+  cwd?: string,
+): BridgeStatusSnapshot {
+  const fakeAgent: LiveAgentLike = {
+    id: sessionId,
+    status: 'idle',
+    ctx,
+    session: {
+      header: { ...(cwd === undefined ? {} : { cwd }) },
+      snapshotEvents: () => events,
+    } as unknown as Session,
+    followup() {},
+    steer() {},
+    cancel() {},
+  }
+  const base = statusSnapshot(ctx, fakeAgent)
+  return {
+    ...base,
+    live: false,
+    running: 'idle',
+    openTurn: false,
   }
 }
 

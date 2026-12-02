@@ -58,6 +58,7 @@ export interface PluginConfig {
   autoArchive: boolean
   autoArchiveDays: number
   autoArchiveExclude: string
+  rpcBridge: boolean
 }
 
 /** Cordis config schema：由 profile 的 entry 配置或设置页表单填充。 */
@@ -148,6 +149,12 @@ export const Config: z<PluginConfig> = z.object({
       .string()
       .default('')
       .description('永不自动归档的会话 id 保留名单，逗号或空白分隔；与收藏一起构成“指定保留”的会话。'),
+  ),
+  rpcBridge: volatile(
+    z
+      .boolean()
+      .default(true)
+      .description('本地回环 RPC 桥总开关：默认开启；向本机外部进程（如反重力 MCP）暴露 Bearer Token 鉴权的会话操控接口。'),
   ),
 })
 
@@ -275,6 +282,21 @@ export function createArchivePolicy(config?: unknown): ArchivePolicy {
     },
     exclude() {
       return parseSessionIdList(bag.autoArchiveExclude)
+    },
+  }
+}
+
+/** 本地回环 RPC 桥策略（实时读取 volatile `rpcBridge`，默认开启）。 */
+export interface RpcPolicy {
+  enabled(): boolean
+}
+
+/** 从插件 Config 构造本地 RPC 策略；未声明时默认开启。 */
+export function createRpcPolicy(config?: unknown): RpcPolicy {
+  const bag = (config ?? {}) as Record<string, unknown>
+  return {
+    enabled() {
+      return readValue<boolean>(bag.rpcBridge) !== false
     },
   }
 }

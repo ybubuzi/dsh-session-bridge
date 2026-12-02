@@ -10,7 +10,7 @@
  * read path core.sessionEvents() probes (`snapshotEvents()`).
  */
 import assert from 'node:assert/strict'
-import { archivedEntries, foldMessages, isStalled, maxSeq, waitForReply } from '../src/core.ts'
+import { archivedEntries, extractEventError, foldMessages, isStalled, maxSeq, segmentsSince, statusSnapshot, waitForReply } from '../src/core.ts'
 
 let passed = 0
 let failed = 0
@@ -172,6 +172,87 @@ await test('maxSeq: empty log is -1 (anchor sentinel)', () => {
   assert.equal(maxSeq([turnStart(0), assistantText(5, 'x')]), 5)
   assert.equal(foldMessages([assistantTool(1)]).length, 1)
   assert.equal(foldMessages([assistantTool(1)])[0].text, undefined)
+})
+
+// --- error surfacing: turn/end, assistant/attempt, compaction/end, command/done ---
+await test('error surfacing: reproduces the 105-turn limit sequence (dedupes attempt+turn/end, sets lastError, clears on recovery)', () => {
+  const errMsg = 'server_error: 星g: 当前会话模型已回复 105 轮，达到上限。(HTTP 400, session_turn_limit_exceeded)'
+  const events = [
+    turnStart(17150, 63),
+    assistantText(17670, '上一轮正常回复'),
+    turnEnd(17671, 63),
+    userMsg(17813, '继续'),
+    { seq: 17823, time: 17823, type: 'compaction/end', data: { compactionId: 'c1', turn: null, error: errMsg } },
+    { seq: 17824, time: 17824, type: 'command/done', data: { commandId: 'cmd-1', kind: 'error', text: 'Compaction could not produce a useful summary.' } },
+    turnStart(17827, 65),
+    {
+      seq: 17832,
+      time: 17832,
+      type: 'assistant/attempt',
+      data: {
+        turn: 65,
+        step: 1,
+        stream: [{ type: 'chunk', time: 17832, chunk: { type: 'finish', reason: { kind: 'error', failure: { message: errMsg, code: 'INVALID_REQUEST', status: 400 } } } }],
+      },
+    },
+    {
+      seq: 17834,
+      time: 17834,
+      type: 'turn/end',
+      data: { turn: 65, reason: { kind: 'error', error: { message: errMsg, code: 'INVALID_REQUEST', status: 400 } } },
+    },
+  ]
+
+  const rows = foldMessages(events)
+  const errorRows = rows.filter((r) => r.role === 'error')
+  // compaction/end (#17823) + command/done (#17824) + deduplicated turn/end (#17834) = 3 rows (not 4)
+  assert.deepEqual(errorRows.map((r) => [r.seq, r.errorSource, r.errorCode]), [
+    [17823, 'compaction/end', undefined],
+    [17824, 'command/done', undefined],
+    [17834, 'turn/end', 'INVALID_REQUEST'],
+  ])
+  assert.deepEqual(JSON.parse(JSON.stringify(rows)), rows, 'folded rows must remain lossless JSON')
+
+  const fakeAgent = { id: 'sess-err', status: 'idle', session: { header: { cwd: 'F:/code' }, snapshotEvents: () => events } }
+  const snap = statusSnapshot({ workspaceRegistry: { list: () => [] } }, fakeAgent)
+  assert.equal(snap.lastTurn, 65)
+  assert.equal(snap.lastTurnOutcome, 'error')
+  assert.equal(snap.lastError?.seq, 17834)
+  assert.equal(snap.lastError?.code, 'INVALID_REQUEST')
+  assert.equal(snap.lastError?.message, errMsg)
+  assert.deepEqual(JSON.parse(JSON.stringify(snap)), snap, 'statusSnapshot must remain lossless JSON')
+
+  const segs = segmentsSince(events, 17813)
+  assert.ok(segs.some((s) => s.seq === 17834 && s.error?.code === 'INVALID_REQUEST'))
+
+  // Once a later turn succeeds with completed + text, lastError clears automatically
+  events.push(turnStart(17835, 66), assistantText(17836, '恢复正常'), { seq: 17837, time: 17837, type: 'turn/end', data: { turn: 66, reason: { kind: 'completed' } } })
+  const recovered = statusSnapshot({ workspaceRegistry: { list: () => [] } }, fakeAgent)
+  assert.equal(recovered.lastTurnOutcome, 'completed')
+  assert.equal(recovered.lastError, undefined)
+  assert.equal(extractEventError(events.at(-1)), null)
+})
+
+await test('wait reply-mode: short-circuits immediately when the awaited turn ends with an error', async () => {
+  const events = [turnStart(0, 1), userMsg(1, 'hi'), assistantText(2, 'old reply'), turnEnd(3, 1)]
+  const baseline = maxSeq(events)
+  setTimeout(() => {
+    events.push(
+      turnStart(4, 2),
+      userMsg(5, '继续'),
+      { seq: 6, time: 6, type: 'turn/end', data: { turn: 2, reason: { kind: 'error', error: { message: 'quota exceeded', code: 'RATE_LIMIT' } } } },
+    )
+  }, 30)
+  const started = Date.now()
+  const result = await waitForReply({ session: fakeSession(events), baselineSeq: baseline, timeoutMs: 5_000 })
+  assert.ok(Date.now() - started < 1_000, 'must return immediately on turn error instead of waiting for timeout')
+  assert.equal(result.timedOut, false)
+  assert.equal(result.stale, false)
+  assert.equal(result.turnEnded, true)
+  assert.equal(result.message, null)
+  assert.equal(result.seq, 6)
+  assert.equal(result.error?.code, 'RATE_LIMIT')
+  assert.equal(result.error?.message, 'quota exceeded')
 })
 
 console.log('')

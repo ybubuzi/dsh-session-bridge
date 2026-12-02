@@ -273,6 +273,11 @@ const settingsRoute = routes.find((route) => route.path === '/session-bridge/set
 assert.ok(settingsRoute !== undefined, 'apply() must mount the settings route when webServer exists')
 assert.equal(settingsRoute.kind, 'exact')
 
+// 外部本地 RPC 面：挂上 /session-bridge/rpc（Bearer Token 鉴权）。
+const rpcRoute = routes.find((route) => route.path === '/session-bridge/rpc')
+assert.ok(rpcRoute !== undefined, 'apply() must mount the RPC route when webServer exists')
+assert.equal(rpcRoute.kind, 'exact')
+
 /** 驱动一条路由处理器（node:http 风格桩）。 */
 async function callRoute(route, { method = 'GET', body } = {}) {
   const res = {

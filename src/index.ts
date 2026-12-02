@@ -16,11 +16,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import { BridgeRegistry } from './registry.ts'
 import { SessionMonitor } from './monitor.ts'
 import { registerBridgeTools, type BridgeEnv } from './tools.ts'
-import { Config, createArchivePolicy, createLoopPolicy, readValue } from './config.ts'
+import { Config, createArchivePolicy, createLoopPolicy, createRpcPolicy, readValue } from './config.ts'
 import { createConfigWriter, registerLoopCommands } from './commands.ts'
 import { FavoritesStore } from './favorites.ts'
 import { AutoArchiver, type AutoArchiveRegistry, type AutoArchiveScheduler, type AutoArchiveSessionSource } from './auto-archive.ts'
 import { registerBridgeRoutes, type SettingsRouteDeps } from './routes.ts'
+import { startBridgeRpcServer } from './rpc.ts'
 
 /** 插件配置：循环自动中断 + 自动归档的开关与默认值（设置页表单与 /cot-loop 共用同一份）。 */
 export { Config }
@@ -88,17 +89,20 @@ export function apply(ctx: Context, config?: unknown): void {
     write: writeConfig,
     writable: () => hasConfigEditor(ctx),
   }
-  // 收藏与设置的同源 HTTP 面：浏览器半（会话菜单 / ★ / 设置页）用它读写；
-  // 没有 webServer 时静默跳过。
-  registerBridgeRoutes(ctx, { favorites, settings })
   // 监控循环会把任务转移到新会话，需要 registry 做桥侧登记（与工具共用同一条创建路径）。
   const monitor = new SessionMonitor(ctx, registry, undefined, policy)
   const env: BridgeEnv = { ctx, registry, monitor, policy, favorites, archive: archivePolicy }
-  registerBridgeTools(env)
+  const tools = registerBridgeTools(env)
+  // 本地回环 RPC 桥：供反重力 MCP / 本机 CLI 跨进程操控会话（127.0.0.1 + Bearer Token）。
+  const rpcPolicy = createRpcPolicy(config)
+  const rpc = startBridgeRpcServer({ ctx, tools, registry, policy: rpcPolicy })
+  // 收藏、设置与 RPC 的同源 HTTP 面：没有 webServer 时静默跳过（独立回环 Server 照常可用）。
+  registerBridgeRoutes(ctx, { favorites, settings, rpc: (req, res) => rpc.handle(req, res) })
   // 斜杠命令 /cot-loop：与设置页共用同一份配置；commands 服务缺失时静默跳过。
   registerLoopCommands(ctx, { policy, writeConfig: createConfigWriter(ctx) })
   ctx.effect(() => () => {
     archiver.dispose()
     monitor.dispose()
+    rpc.dispose()
   })
 }

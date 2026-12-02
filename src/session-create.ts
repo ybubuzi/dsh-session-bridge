@@ -11,16 +11,21 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import * as sessionPkg from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import * as agentApi from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import {
   attachSessionToWorkspace,
+  extractModelSelection,
+  getLiveAgent,
+  inspectPersistedSession,
   maxSeq,
   resolveTargetCwd,
   sessionEvents,
   userMessage,
   workspaceByPath,
+  type BridgeModelSelection,
   type LiveAgentLike,
   type TargetCwdArgs,
 } from './core.ts'
@@ -94,6 +99,8 @@ export interface CreateBridgeSessionOptions extends TargetCwdArgs {
   reasoningEffort?: string
   /** 会话 id 前缀（默认 `sb-`）。 */
   idPrefix?: string
+  /** 目标目录尚未在 DSH 登记工作区且目录存在时，自动创建工作区后再挂载（默认 false）。 */
+  ensureWorkspace?: boolean
 }
 
 export interface CreatedBridgeSession {
@@ -188,7 +195,10 @@ export async function createBridgeSession(
   // 镜像 session-controller.create 的记账：把新会话计入其 cwd 所属的
   // workspace，否则会话出现在 UI "未分组"（workspace sessionIds 只经
   // attach/bootstrap 两条路径记账）。
-  const workspaceId = await attachSessionToWorkspace(ctx, sessionId as SessionId, targetCwd) ?? workspaceByPath(ctx, targetCwd)
+  const workspaceId =
+    (await attachSessionToWorkspace(ctx, sessionId as SessionId, targetCwd, {
+      ensureWorkspace: options.ensureWorkspace === true,
+    })) ?? workspaceByPath(ctx, targetCwd)
   registry.record({
     sessionId,
     ...(typeof options.title === 'string' && options.title.trim() !== '' ? { title: options.title.trim() } : {}),
@@ -212,6 +222,247 @@ export async function createBridgeSession(
     sessionId,
     cwd: targetCwd,
     ...(workspaceId === undefined ? {} : { workspaceId }),
+    agent,
+    ...(baselineSeq === undefined ? {} : { baselineSeq }),
+  }
+}
+
+export interface ForkBridgeSessionOptions extends TargetCwdArgs {
+  /** 源会话 id（live 或持久化均可）。 */
+  sourceSessionId: string
+  /** 分叉截断到的包含式事件序号（省略则取源会话最新事件末尾）。 */
+  atSeq?: number
+  title?: string
+  prompt?: string
+  agentPreset?: string
+  provider?: string
+  model?: string
+  reasoningEffort?: string
+  idPrefix?: string
+  ensureWorkspace?: boolean
+}
+
+export interface ForkedBridgeSession extends CreatedBridgeSession {
+  sourceSessionId: string
+  forkedAtSeq: number
+  inheritedEventCount: number
+  modelSelection?: BridgeModelSelection
+}
+
+function constructForkSeed(events: readonly SessionEvent[], boundary: number): SessionEvent[] {
+  const pkg = sessionPkg as unknown as {
+    buildForkSeed?: (evs: readonly SessionEvent[], b: SessionSeq) => SessionEvent[]
+  }
+  if (typeof pkg.buildForkSeed === 'function') {
+    try {
+      return pkg.buildForkSeed(events, boundary as SessionSeq)
+    } catch {
+      // 历史或简化日志若不满足严格 V4 closer 断言，回退到下方最小合法种子构造。
+    }
+  }
+  // 向下兼容旧版 dsh-session：截取 [0..boundary] 并补齐 inherited end-seed 与未闭合 turn closer。
+  const prefix = events.slice(0, boundary + 1)
+  const boundaryEvent = events[boundary]
+  const stamp = boundaryEvent?.time ?? Date.now()
+  const out: SessionEvent[] = [
+    ...prefix,
+    {
+      type: 'session/end-seed',
+      seq: (boundary + 1) as SessionSeq,
+      time: stamp,
+      data: { inherited: true },
+    } as SessionEvent,
+  ]
+  let openTurnNumber: number | null = null
+  for (const ev of prefix) {
+    if (ev.type === 'turn/start') openTurnNumber = (ev.data as { turn: number }).turn
+    if (ev.type === 'turn/end') openTurnNumber = null
+  }
+  if (openTurnNumber !== null) {
+    out.push({
+      type: 'turn/end',
+      seq: out.length as SessionSeq,
+      time: stamp,
+      data: { turn: openTurnNumber, reason: { kind: 'forked' } },
+    } as SessionEvent)
+  }
+  return out
+}
+
+/**
+ * 从任意既有会话（在线或离线）在指定 `atSeq`（默认末尾）原生分叉出一个全新的顶层主会话：
+ *  - 通过官方 `buildForkSeed` 生成带 `session/end-seed (inherited: true)` 与未闭合 turn closer 的种子；
+ *  - 若显式传入新的 `provider` + `model`，额外调用 `agent.model.select(...)` 覆盖种子历史中的旧模型路由；
+ *  - 自动挂载到所属工作区（支持 `ensureWorkspace`），可选立即投递首条新指令。
+ */
+export async function forkBridgeSession(
+  ctx: Context,
+  registry: BridgeRegistry,
+  options: ForkBridgeSessionOptions,
+): Promise<ForkedBridgeSession> {
+  const sourceId = options.sourceSessionId.trim()
+  if (sourceId === '') throw new Error('sourceSessionId must be a non-empty string')
+
+  const liveSource = getLiveAgent(ctx, sourceId)
+  let sourceEvents: readonly SessionEvent[]
+  let sourceCwd: string | undefined
+  let sourcePreset: string | undefined
+  let donorCtx: Context | undefined
+
+  if (liveSource !== undefined) {
+    sourceEvents = sessionEvents(liveSource.session)
+    sourceCwd = liveSource.session.header.cwd
+    sourcePreset = liveSource.session.header.agentPreset
+    donorCtx = liveSource.ctx
+  } else {
+    const inspected = await inspectPersistedSession(ctx, sourceId)
+    sourceEvents = inspected.events
+    sourceCwd = inspected.meta.cwd
+    sourcePreset = (inspected.meta as { agentPreset?: string }).agentPreset
+  }
+
+  const targetCwd = await resolveTargetCwd(ctx, sourceCwd, options)
+  const sourceModel = extractModelSelection(sourceEvents, liveSource)
+
+  const hasExplicitProvider = typeof options.provider === 'string' && options.provider.trim() !== ''
+  const hasExplicitModel = typeof options.model === 'string' && options.model.trim() !== ''
+  const hasExplicitEffort = typeof options.reasoningEffort === 'string' && options.reasoningEffort.trim() !== ''
+
+  const provider = hasExplicitProvider ? options.provider!.trim() : (sourceModel?.provider ?? '')
+  const model = hasExplicitModel ? options.model!.trim() : (sourceModel?.model ?? '')
+  const reasoningEffort = hasExplicitEffort ? options.reasoningEffort!.trim() : sourceModel?.reasoningEffort
+
+  const maxAvailable = sourceEvents.length - 1
+  let forkedAtSeq = -1
+  let inheritedEventCount = 0
+  let seed: SessionEvent[] | undefined
+
+  if (maxAvailable >= 0) {
+    const boundary = options.atSeq !== undefined ? options.atSeq : maxAvailable
+    if (!Number.isInteger(boundary) || boundary < 0 || boundary > maxAvailable) {
+      throw new Error(`invalid atSeq ${String(options.atSeq)}: valid range is 0..${String(maxAvailable)}`)
+    }
+    forkedAtSeq = boundary
+    inheritedEventCount = boundary + 1
+    seed = constructForkSeed(sourceEvents, boundary)
+  }
+
+  const defaultPreset = (ctx.agentPresets as unknown as { defaultId?: unknown } | undefined)?.defaultId
+  const requestedPreset =
+    typeof options.agentPreset === 'string' && options.agentPreset.trim() !== ''
+      ? options.agentPreset.trim()
+      : (sourcePreset ?? (typeof defaultPreset === 'string' && defaultPreset !== '' ? defaultPreset : undefined))
+
+  const selection: ModelSelectionRef = {
+    current: {
+      ...(provider !== '' ? { provider } : {}),
+      ...(model !== '' ? { model } : {}),
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+    },
+  }
+  const installModelSelection = (agentApi as unknown as { installModelSelection?: InstallModelSelection }).installModelSelection
+
+  const sessionId = `${options.idPrefix ?? 'sb-fork-'}${randomUUID()}`
+  const agents = ctx.agents as unknown as {
+    create(opts: {
+      sessionId: string
+      meta?: Record<string, unknown>
+      seed?: readonly SessionEvent[]
+      inheritedEventCount?: number
+      agentOptions?: Record<string, unknown>
+      setup?: (agentCtx: Context) => void | Promise<void>
+    }): Promise<{ agent: LiveAgentLike }>
+  }
+
+  const handle = await agents.create({
+    sessionId,
+    meta: {
+      cwd: targetCwd,
+      parentSession: sourceId,
+      ...(seed !== undefined ? { isSeeded: true } : {}),
+      ...(requestedPreset === undefined ? {} : { agentPreset: requestedPreset }),
+    },
+    ...(seed !== undefined ? { seed, inheritedEventCount } : {}),
+    agentOptions: {
+      ...(provider !== '' ? { provider } : {}),
+      ...(model !== '' ? { model } : {}),
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+    },
+    setup: async (agentCtx: Context) => {
+      if (requestedPreset !== undefined) {
+        const presets = ctx.agentPresets as unknown as { mount(agentCtx: Context, id: string): Promise<unknown> }
+        await presets.mount(agentCtx, requestedPreset)
+      } else if (donorCtx !== undefined) {
+        const presets = ctx.agentPresets as unknown as { composeFrom(agentCtx: Context, parentCtx: Context): string | undefined }
+        presets.composeFrom(agentCtx, donorCtx)
+      }
+      if (installModelSelectionCompat(installModelSelection, agentCtx, selection)) return
+      const hookable = agentCtx as unknown as { on(name: string, listener: (...args: unknown[]) => unknown): unknown }
+      hookable.on('agent/request', async (_payload: unknown, next: unknown) => {
+        const nxt = next as () => Promise<Record<string, unknown>>
+        const resolved = await nxt()
+        const sel = selection.current
+        if (sel === undefined) return resolved
+        const { reasoningEffort: _drop, ...rest } = resolved
+        return {
+          ...rest,
+          ...(sel.provider === undefined ? {} : { provider: sel.provider }),
+          ...(sel.model === undefined ? {} : { model: sel.model }),
+          ...(sel.reasoningEffort === undefined ? {} : { reasoningEffort: sel.reasoningEffort }),
+        }
+      })
+    },
+  })
+
+  const agent = handle.agent
+  // 关键：继承的种子里带有旧会话的 `request/header`（例如已失效模型）；
+  // 若调用方显式指定了新模型，必须调用 `agent.model.select` 写入 `model/selection` 覆盖旧记录。
+  if ((hasExplicitProvider || hasExplicitModel || hasExplicitEffort) && provider !== '' && model !== '') {
+    const modelCtrl = (agent as unknown as { model?: { select?: (sel: Record<string, unknown>) => void } }).model
+    if (modelCtrl !== undefined && typeof modelCtrl.select === 'function') {
+      try {
+        modelCtrl.select({
+          provider,
+          model,
+          ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+        })
+      } catch {
+        // 旧宿主无 model 投影时由上面的 agentOptions / agent/request 钩子兜底。
+      }
+    }
+  }
+
+  const workspaceId =
+    (await attachSessionToWorkspace(ctx, sessionId as SessionId, targetCwd, {
+      ensureWorkspace: options.ensureWorkspace !== false,
+    })) ?? workspaceByPath(ctx, targetCwd)
+
+  registry.record({
+    sessionId,
+    ...(typeof options.title === 'string' && options.title.trim() !== '' ? { title: options.title.trim() } : {}),
+    cwd: targetCwd,
+    ...(workspaceId === undefined ? {} : { workspaceId }),
+    ...(provider !== '' ? { provider } : {}),
+    ...(model !== '' ? { model } : {}),
+    source: 'create',
+  })
+
+  let baselineSeq: number | undefined
+  if (typeof options.prompt === 'string' && options.prompt.trim() !== '') {
+    baselineSeq = maxSeq(sessionEvents(agent.session))
+    agent.followup(userMessage(options.prompt.trim()))
+    registry.touch(sessionId)
+  }
+
+  const effectiveModel = extractModelSelection(sessionEvents(agent.session), agent)
+  return {
+    sessionId,
+    sourceSessionId: sourceId,
+    forkedAtSeq,
+    inheritedEventCount,
+    cwd: targetCwd,
+    ...(workspaceId === undefined ? {} : { workspaceId }),
+    ...(effectiveModel === undefined ? {} : { modelSelection: effectiveModel }),
     agent,
     ...(baselineSeq === undefined ? {} : { baselineSeq }),
   }

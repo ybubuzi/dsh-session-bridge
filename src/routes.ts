@@ -19,6 +19,8 @@ import type { FavoritesStore } from './favorites.ts'
 export const FAVORITES_ROUTE_PATH = '/session-bridge/favorites'
 /** 插件设置路由的绝对路径（设置页读写 autoArchive* / loopGuard）。 */
 export const SETTINGS_ROUTE_PATH = '/session-bridge/settings'
+/** 本地外部进程 RPC 路由（Bearer Token + 回环校验，不走浏览器 Cookie）。 */
+export const EXTERNAL_RPC_ROUTE_PATH = '/session-bridge/rpc'
 
 const MAX_BODY_BYTES = 4 * 1024
 
@@ -295,7 +297,11 @@ export async function handleSettingsRequest(
  */
 export function registerBridgeRoutes(
   ctx: Context,
-  deps: { favorites: FavoritesStore; settings?: SettingsRouteDeps },
+  deps: {
+    favorites: FavoritesStore
+    settings?: SettingsRouteDeps
+    rpc?: (req: IncomingLike, res: OutgoingLike) => Promise<number>
+  },
 ): void {
   const definitions: RouteDefinition[] = [
     {
@@ -308,6 +314,13 @@ export function registerBridgeRoutes(
     definitions.push({
       path: SETTINGS_ROUTE_PATH,
       handle: (req, res) => handleSettingsRequest(ctx, settings, req, res),
+    })
+  }
+  const rpc = deps.rpc
+  if (rpc !== undefined) {
+    definitions.push({
+      path: EXTERNAL_RPC_ROUTE_PATH,
+      handle: (req, res) => rpc(req, res),
     })
   }
   const candidate = ctx as unknown as {

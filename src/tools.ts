@@ -51,6 +51,26 @@ export interface BridgeEnv {
   archive: ArchivePolicy
 }
 
+export interface BridgeCallableTool {
+  readonly name: string
+  readonly description?: string
+  readonly parameters?: Record<string, unknown>
+  readonly output?: {
+    render?: (args: unknown, value: unknown) => ReadonlyArray<{ type: string; text?: string }>
+  }
+  execute(args: unknown, exec: { signal: AbortSignal; agent?: unknown }): Promise<unknown>
+}
+
+let activeCatalog: Map<string, BridgeCallableTool> | undefined
+
+function registerOne(env: BridgeEnv, tool: Parameters<typeof env.ctx.tools.register>[0]): void {
+  const candidate = tool as unknown as BridgeCallableTool
+  if (activeCatalog !== undefined && typeof candidate?.name === 'string' && typeof candidate?.execute === 'function') {
+    activeCatalog.set(candidate.name, candidate)
+  }
+  env.ctx.tools.register(tool)
+}
+
 function asJson(value: unknown): Record<string, JsonValue> {
   return value as Record<string, JsonValue>
 }
@@ -83,6 +103,14 @@ function liveAgents(env: BridgeEnv): LiveAgentLike[] {
 /** 等待结果里的状态附注行（wait / send / create 三处渲染共用）。 */
 function waitNotes(reply: Record<string, unknown>): string[] {
   const notes: string[] = []
+  const err = reply.error as { source?: unknown; code?: unknown; message?: unknown } | undefined
+  if (err !== undefined && err !== null && typeof err === 'object' && typeof err.message === 'string') {
+    const tag = [
+      typeof err.source === 'string' ? err.source : 'error',
+      typeof err.code === 'string' && err.code !== '' ? err.code : undefined,
+    ].filter((x) => x !== undefined).join(':')
+    notes.push(`[error ${tag}] ${err.message}`)
+  }
   if (reply.timedOut === true) notes.push('[wait timed out]')
   if (reply.stale === true) notes.push('[stale] pre-existing reply — nothing new arrived during the wait')
   if (reply.aborted === true) notes.push('[wait aborted]')
@@ -100,11 +128,15 @@ function renderWait(wait: BridgeWaitResult): Record<string, unknown> {
       ...(row.reasoning !== undefined ? { reasoning: row.reasoning } : {}),
       images: row.images,
       toolCalls: row.toolCalls ?? [],
+      ...(row.errorSource === undefined ? {} : { errorSource: row.errorSource }),
+      ...(row.errorCode === undefined ? {} : { errorCode: row.errorCode }),
+      ...(row.errorStatus === undefined ? {} : { errorStatus: row.errorStatus }),
     },
     seq: wait.seq,
     turnEnded: wait.turnEnded,
     timedOut: wait.timedOut,
     ...(wait.stale === true ? { stale: true } : {}),
+    ...(wait.error === undefined ? {} : { error: wait.error }),
     aborted: wait.aborted,
     waitedMs: wait.waitedMs,
   }
@@ -137,12 +169,13 @@ interface CreateArgs {
   provider?: string
   model?: string
   reasoningEffort?: string
+  ensureWorkspace?: boolean
   waitForReply?: boolean
   timeoutMs?: number
 }
 
 function registerCreate(env: BridgeEnv): void {
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_create',
     description: 'Create a NEW main session (a top-level session that also appears in the DSH session list) and optionally send its first prompt. '
       + 'The session runs in the target workspace: pass workspaceId or cwd to target another workspace (cross-workspace), otherwise the caller\'s current workspace is used. '
@@ -191,6 +224,7 @@ function registerCreate(env: BridgeEnv): void {
         ...(typeof args.provider === 'string' ? { provider: args.provider } : {}),
         ...(typeof args.model === 'string' ? { model: args.model } : {}),
         ...(typeof args.reasoningEffort === 'string' ? { reasoningEffort: args.reasoningEffort } : {}),
+        ...(args.ensureWorkspace === true ? { ensureWorkspace: true } : {}),
       })
 
       let reply: ReturnType<typeof renderWait> | undefined
@@ -220,7 +254,7 @@ interface SendArgs {
 }
 
 function registerSend(env: BridgeEnv): void {
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_send',
     description: 'Send a message to any session (by id) and let it start working. If the session is not currently live (offline/persisted), call session_bridge_resume first. mode=queue appends a normal turn; mode=steer injects a step that interrupts the running turn. With waitForReply=true the tool blocks until that session produces its next assistant reply (turn complete), useful for reply-driven orchestration across sessions.',
     parameters: {
@@ -278,7 +312,7 @@ interface ResumeArgs {
 }
 
 function registerResume(env: BridgeEnv): void {
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_resume',
     description: 'Bring an existing persisted (offline) session back online so session_bridge_send / session_bridge_wait / session_bridge_read can operate on it. Resumes by session id; the session becomes live again (same as opening it). If already live this is a no-op. Provider/model default to the session previous config.',
     parameters: {
@@ -360,7 +394,7 @@ interface WaitArgsTool {
 }
 
 function registerWait(env: BridgeEnv): void {
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_wait',
     description: 'Wait for a session next assistant output: blocks (polling the session log) until a NEW assistant output appears after sinceSeq (default: the latest seq at call time). waitFor=reply returns as soon as a new assistant TEXT reply is readable; waitFor=segment returns as soon as any new COMPLETED output segment appears (an assistant/message step — text, reasoning, or tool-call turn), i.e. it does NOT wait for the whole turn, so you can observe the chain-of-thought/output paragraph by paragraph as it is produced. If no new output arrives within the budget, the latest PRE-EXISTING reply/segment is returned with stale=true (so an already-landed reply is never lost as "(no text)"). Returns the output summary, or timedOut/aborted when the deadline or caller cancellation ends the wait. Use it to consume output produced asynchronously by another session (e.g. a session you sent a message to, or one working on its own); to read a reply that may already exist, pass the sinceSeq anchor returned by send/create.',
     parameters: {
@@ -423,7 +457,7 @@ interface SegmentsArgs {
   limit?: number
 }
 function registerSegments(env: BridgeEnv): void {
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_segments',
     description: 'Read the completed output segments of a session incrementally - each finished assistant step (one assistant/message paragraph), without waiting for the whole turn. Pass sinceSeq to page forward. Use this to watch a session produce its chain-of-thought / output paragraph by paragraph as each step finishes.',
     parameters: {
@@ -439,6 +473,11 @@ function registerSegments(env: BridgeEnv): void {
         if (segs.length === 0) return [{ type: 'text' as const, text: '(no completed segments)' }]
         const lines = segs.map((sg) => {
           const head = 'seg #' + String(sg.seq) + ' (turn ' + String(sg.turn) + ' step ' + String(sg.step) + ')'
+          const err = sg.error as { source?: unknown; code?: unknown; message?: unknown } | undefined
+          if (err !== undefined && err !== null && typeof err === 'object' && typeof err.message === 'string') {
+            const codePart = typeof err.code === 'string' && err.code !== '' ? ':' + err.code : ''
+            return head + ` [error ${String(err.source ?? 'error')}${codePart}]: ` + err.message.slice(0, 200)
+          }
           const text = typeof sg.text === 'string' ? sg.text : ''
           const reason = typeof sg.reasoning === 'string' && sg.reasoning !== '' ? ' [reasoning ' + sg.reasoning.length + ' chars]' : ''
           const tools = Array.isArray(sg.toolCalls) && sg.toolCalls.length > 0 ? ' [tools: ' + sg.toolCalls.join(',') + ']' : ''
@@ -492,6 +531,7 @@ function registerSegments(env: BridgeEnv): void {
           ...(sg.text === undefined ? {} : { text: sg.text }),
           ...(sg.reasoning === undefined ? {} : { reasoning: sg.reasoning }),
           ...(sg.toolCalls.length > 0 ? { toolCalls: sg.toolCalls } : {}),
+          ...(sg.error === undefined ? {} : { error: sg.error }),
         })),
       })
     },
@@ -502,20 +542,24 @@ interface ReadArgs {
   sessionId: string
   sinceSeq?: number
   limit?: number
-  role?: 'user' | 'assistant' | 'both'
+  role?: 'user' | 'assistant' | 'error' | 'tool' | 'both'
   includeReasoning?: boolean
+  includeTools?: boolean
+  maxToolChars?: number
 }
 
 function registerRead(env: BridgeEnv): void {
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_read',
-    description: 'Read messages from any session — live or persisted (offline) — folding its event log into user/assistant text rows. By default returns the latest 20 messages; use limit for more (max 100) and sinceSeq to page forward from an event seq. role filters user/assistant rows; includeReasoning=false drops reasoning blocks.',
+    description: 'Read messages, error records, and optional tool call/result details from any session — live or persisted (offline) — folding its event log into user/assistant/error/tool rows. By default returns the latest 20 items; use limit for more (max 100) and sinceSeq to page forward from an event seq. Pass includeTools=true (or role="tool") to expand tool/call arguments and tool/result outputs.',
     parameters: {
       sessionId: { type: 'string', required: true, description: 'Session id to read (any session, even offline).' },
       sinceSeq: { type: 'number', description: 'Only return messages with seq greater than this value (paging).' },
       limit: { type: 'number', description: 'Number of most recent messages to return (default 20, max 100).' },
-      role: { type: 'string', enum: ['user', 'assistant', 'both'], description: 'role filter (default both).' },
+      role: { type: 'string', enum: ['user', 'assistant', 'error', 'tool', 'both'], description: 'role filter (default both).' },
       includeReasoning: { type: 'boolean', description: 'Include assistant reasoning blocks (default true).' },
+      includeTools: { type: 'boolean', description: 'Include tool/call arguments and tool/result summaries (default false).' },
+      maxToolChars: { type: 'number', description: 'Max characters per tool argument/result snippet when includeTools is true (default 1500).' },
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
@@ -524,6 +568,18 @@ function registerRead(env: BridgeEnv): void {
         const messages = (v.messages as Array<Record<string, unknown>> | null) ?? []
         if (messages.length === 0) return [{ type: 'text' as const, text: '(no messages)' }]
         const lines = messages.map((m) => {
+          if (m.role === 'error') {
+            const src = typeof m.errorSource === 'string' ? m.errorSource : 'error'
+            const code = typeof m.errorCode === 'string' && m.errorCode !== '' ? ':' + m.errorCode : ''
+            return `error [${src}${code}] #${String(m.seq)}: ${typeof m.text === 'string' ? m.text : '(unknown error)'}`
+          }
+          if (m.role === 'tool') {
+            const phase = m.toolPhase === 'result' ? 'tool/result' : 'tool/call'
+            const name = typeof m.toolName === 'string' && m.toolName !== '' ? m.toolName : 'tool'
+            const errFlag = m.toolIsError === true ? ' ERROR' : ''
+            const text = typeof m.text === 'string' ? m.text : ''
+            return `${phase} [${name}${errFlag}] #${String(m.seq)}: ${text}`
+          }
           const head = m.role === 'user' ? 'user' : 'assistant'
           const text = typeof m.text === 'string' ? m.text : '(no text)'
           return head + ' #' + String(m.seq) + ': ' + text
@@ -552,9 +608,12 @@ function registerRead(env: BridgeEnv): void {
         live = false
         cwd = inspection.meta.cwd
       }
-      let rows = foldMessages(events)
+      const includeTools = args.includeTools === true || args.role === 'tool'
+      let rows = foldMessages(events, { includeTools, maxToolChars: args.maxToolChars })
       if (args.role === 'user') rows = rows.filter((r) => r.role === 'user')
       if (args.role === 'assistant') rows = rows.filter((r) => r.role === 'assistant')
+      if (args.role === 'error') rows = rows.filter((r) => r.role === 'error')
+      if (args.role === 'tool') rows = rows.filter((r) => r.role === 'tool')
       if (args.includeReasoning === false) rows = rows.map((r) => ({ ...r, reasoning: undefined }))
       const sinceSeq = typeof args.sinceSeq === 'number' && Number.isInteger(args.sinceSeq) && args.sinceSeq >= 0 ? args.sinceSeq : undefined
       if (sinceSeq !== undefined) rows = rows.filter((r) => r.seq > sinceSeq)
@@ -579,6 +638,13 @@ function registerRead(env: BridgeEnv): void {
           ...(r.reasoning === undefined ? {} : { reasoning: r.reasoning }),
           images: r.images,
           ...(r.toolCalls === undefined ? {} : { toolCalls: r.toolCalls }),
+          ...(r.errorSource === undefined ? {} : { errorSource: r.errorSource }),
+          ...(r.errorCode === undefined ? {} : { errorCode: r.errorCode }),
+          ...(r.errorStatus === undefined ? {} : { errorStatus: r.errorStatus }),
+          ...(r.toolPhase === undefined ? {} : { toolPhase: r.toolPhase }),
+          ...(r.toolName === undefined ? {} : { toolName: r.toolName }),
+          ...(r.toolCallId === undefined ? {} : { toolCallId: r.toolCallId }),
+          ...(r.toolIsError === undefined ? {} : { toolIsError: r.toolIsError }),
         })),
         nextSeq: maxSeq(events),
         totalEvents: events.length,
@@ -598,7 +664,7 @@ interface FindArgs {
 }
 
 function registerFind(env: BridgeEnv): void {
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_find',
     description: 'Find sessions by name (title), session id, workspace, or directory — across ALL workspaces. Live agents are always current; persisted (offline) sessions come from the durable session store. A plain query matches session id / title / cwd as a case-insensitive substring. Offline titles are resolved lazily from the session log (bounded); bridge-registered titles (from session_bridge_create title) are matched as aliases and used as a fallback. Returns metadata + live/running state, ready to pass to create/send/resume/wait/read.',
     parameters: {
@@ -770,7 +836,7 @@ interface FavoriteArgs {
  * 在会话行显示 ★、让每小时自动归档跳过它。收藏不改变任何排序。
  */
 function registerFavorite(env: BridgeEnv): void {
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_favorite',
     description: 'Favorite or unfavorite one session, or list favorites. A favorite is this plugin\'s own marker, NOT workspace pinning: it never reorders sessions and never pins them; it only shows a ★ on the session row in the workspace menu UI and exempts the session from the hourly auto-archive (autoArchive). Unavailable while auto-archive is off: favorites then have no effect and the whole favorites UI is hidden. Omit sessionId (or pass list: true) to list the favorite set; pass sessionId plus favorite: false to remove. Returns lossless JSON only (an unresolvable title is omitted, never written as undefined).',
     parameters: {
@@ -830,19 +896,27 @@ function registerFavorite(env: BridgeEnv): void {
   }))
 }
 
-export function registerBridgeTools(env: BridgeEnv): void {
-  registerCreate(env)
-  registerSend(env)
-  registerResume(env)
-  registerWait(env)
-  registerSegments(env)
-  registerRead(env)
-  registerFind(env)
-  registerStatus(env)
-  registerCancel(env)
-  registerMonitor(env)
-  registerArchive(env)
-  registerFavorite(env)
+export function registerBridgeTools(env: BridgeEnv): ReadonlyMap<string, BridgeCallableTool> {
+  const catalog = new Map<string, BridgeCallableTool>()
+  const previous = activeCatalog
+  activeCatalog = catalog
+  try {
+    registerCreate(env)
+    registerSend(env)
+    registerResume(env)
+    registerWait(env)
+    registerSegments(env)
+    registerRead(env)
+    registerFind(env)
+    registerStatus(env)
+    registerCancel(env)
+    registerMonitor(env)
+    registerArchive(env)
+    registerFavorite(env)
+  } finally {
+    activeCatalog = previous
+  }
+  return catalog
 }
 
 interface MonitorStartArgs {
@@ -914,7 +988,7 @@ function renderMonitorState(entry: MonitorEntryState, policy?: LoopPolicy): stri
 }
 
 function registerMonitor(env: BridgeEnv): void {
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_monitor_start',
     description: 'Start a background watchdog on a main session: poll its progress at an interval, and automatically schedule — steer the session when it stalls (or, with useLlm, when it drifts off-track), cancel it when it stays stuck past maxStuckCycles, and stop when a done keyword appears while idle. It can also enforce chain-of-thought rules via coRules: e.g. coRules=[{match:"not-contains",field:"reasoning",value:"I\'m",action:"cancel"}] stops the session the moment its live reasoning stops containing I\'m (evaluated on each poll while running). This is the "monitor worker" that watches a main task thread and corrects/stops it. Uses session_bridge_status-style facts; pass sessionId of a live session. Returns the watchdog state.'
       + ' It also detects chain-of-thought LOOPS by default — the same content repeated over and over (e.g. "写。好。Go。写。好。Go。写。好。Go。"). A stall check cannot catch this (every cycle lands new events, so the target never looks stalled), so on a loop the watchdog interrupts the session and TRANSFERS the task to a new session, which receives a handoff prompt (original session id, task, recent context, and the descendant list) and is watched by default. Subagents: still-running descendants are left running and listed in the handoff (default loopDescendants="report" — never cancelled), loopDescendants="stop" cancels them before transferring, "ignore" drops them. A subagent session that loops is only cancelled, never transferred (that would break the execution tree). Knobs: loopGuard, loopField (reasoning|text|both), loopMinCycles, loopMinRepeats, loopMinConfidence, loopMinHits, loopCooldownMs, loopMaxTransfers (default 3, also the transfer-depth cap), loopTransfer, loopAutoMonitor, loopDescendants, loopHandoffPrompt, loopTransferDepth. A PLUGIN-LEVEL switch (config field loopGuard, toggled with the /cot-loop slash command or Settings → Plugins → dsh-session-bridge) disables loop detection for every monitor at once; passing loopGuard=false here does the same for this monitor alone.',
@@ -993,7 +1067,7 @@ function registerMonitor(env: BridgeEnv): void {
     },
   }))
 
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_monitor_stop',
     description: 'Stop the background watchdog on a session (keep the session itself running). Returns whether a watchdog was active and stopped.',
     parameters: {
@@ -1013,7 +1087,7 @@ function registerMonitor(env: BridgeEnv): void {
     },
   }))
 
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_monitor_list',
     description: 'List all active watchdogs started via session_bridge_monitor_start, with their poll interval, stall threshold, stuck count, last action, and done status.',
     parameters: {},
@@ -1065,15 +1139,30 @@ function pruneReasoning(snapshot: BridgeStatusSnapshot, mode: StatusReasoning): 
  */
 function renderStatus(snapshot: BridgeStatusSnapshot, stalledMsThreshold: number): string[] {
   const lines: string[] = []
-  const runLabel = snapshot.running === 'running' ? 'running' : 'idle'
+  const runLabel = snapshot.live === false ? 'offline' : (snapshot.running === 'running' ? 'running' : 'idle')
   lines.push(`${runLabel} ${snapshot.sessionId}${snapshot.title === undefined ? '' : ` ("${snapshot.title}")`}`)
-  if (snapshot.openTurn) lines.push(`openTurn: yes (turn #${snapshot.lastTurn})`)
-  else lines.push(`openTurn: no (last turn #${snapshot.lastTurn})`)
+  if (snapshot.modelSelection !== undefined) {
+    const effort = snapshot.modelSelection.reasoningEffort !== undefined ? ` [${snapshot.modelSelection.reasoningEffort}]` : ''
+    lines.push(`model: ${snapshot.modelSelection.provider}/${snapshot.modelSelection.model}${effort}`)
+  }
+  if (snapshot.openTurn) {
+    lines.push(`openTurn: yes (turn #${snapshot.lastTurn})`)
+  } else {
+    const outcomeSuffix =
+      snapshot.lastTurnOutcome !== undefined && snapshot.lastTurnOutcome !== 'completed'
+        ? `, outcome: ${snapshot.lastTurnOutcome}`
+        : ''
+    lines.push(`openTurn: no (last turn #${snapshot.lastTurn}${outcomeSuffix})`)
+  }
   if (snapshot.stalledMs !== null) {
     const stalled = isStalled(snapshot.running, snapshot.stalledMs, stalledMsThreshold)
     lines.push(`lastActivity: now-${snapshot.stalledMs}ms${stalled ? ' [STALLED]' : ''}`)
   }
   if (snapshot.pendingWork) lines.push(`pendingWork: ${snapshot.nextTurnCount} turn + ${snapshot.nextStepCount} step`)
+  if (snapshot.lastError !== undefined) {
+    const codeSuffix = snapshot.lastError.code !== undefined ? ` ${snapshot.lastError.code}` : ''
+    lines.push(`lastError [#${snapshot.lastError.seq} ${snapshot.lastError.source}${codeSuffix}]: ${snapshot.lastError.message}`)
+  }
   if (snapshot.lastAssistantText !== undefined) lines.push(`lastReply: ${snapshot.lastAssistantText}`)
   if (snapshot.reasoningTail !== undefined && snapshot.reasoningTail !== '') {
     const preview = snapshot.reasoningTail.length > 160 ? snapshot.reasoningTail.slice(0, 160) + '…' : snapshot.reasoningTail
@@ -1083,7 +1172,7 @@ function renderStatus(snapshot: BridgeStatusSnapshot, stalledMsThreshold: number
 }
 
 function registerStatus(env: BridgeEnv): void {
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_status',
     description: 'Inspect a session\'s live progress for monitoring/scheduling. Returns running/idle, whether a turn is open, last turn number, time since the last event (for stall detection), pending queued work, and the latest text reply. It also surfaces the session\'s chain-of-thought: lastReasoning is the most recent finalized reasoning block, liveReasoning is the in-flight reasoning streamed for the current handled turn (reasoning-delta), and reasoningTail is a compact merged preview. reasoning=none drops all three to keep tokens small. When stalledMsThreshold is given, marks a RUNNING session as stalled once the time since the last event exceeds it (idle sessions are never flagged — a quiet finished session is not stuck). Pass sessionId of a live session (use session_bridge_find to locate; session_bridge_resume to bring an offline one online). Use this as the "observe" step of a monitor→decide→steer/cancel loop.',
     parameters: {
@@ -1136,7 +1225,7 @@ interface CancelArgs {
 }
 
 function registerCancel(env: BridgeEnv): void {
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_cancel',
     description: 'Stop a running session: abort the active turn (and if keepInbox is false, also clear queued/steering work). Mirrors the agent cancel primitive. Use this as the "stop" step of a monitor→decide loop when a task has gone wrong, is stuck, or should be terminated. Returns the session state after cancellation. To resume later use session_bridge_resume; to re-queue work use session_bridge_send.',
     parameters: {
@@ -1200,7 +1289,7 @@ function renderArchived(ids: readonly string[]): string {
 }
 
 function registerArchive(env: BridgeEnv): void {
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_archive',
     description: 'Archive one session: add it to the workspace registry\'s global archive set so it is hidden from every grouping surface in the UI (Un/grouped, workspaces) while its session history and workspace position are preserved. Mirrors the workspace controller archiveSession. The session must exist (live or in session persistence) and, without stopActivity, must be inactive — otherwise the archive is refused with "the session is active". Returns the affected session id and the resulting archive size (the newest ids only; use session_bridge_archived for a listing).',
     parameters: {
@@ -1234,7 +1323,7 @@ function registerArchive(env: BridgeEnv): void {
     },
   }))
 
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_unarchive',
     description: 'Unarchive one session: drop it from the workspace registry\'s global archive set so it is visible again on every grouping surface at its recorded position (its workspace accounting is never touched by archiving, so the slot is still there). Mirrors the workspace controller unarchiveSession. An unknown or not-archived id is an idempotent no-op. Returns the affected session id and the resulting archive size (the newest ids only; use session_bridge_archived for a listing).',
     parameters: {
@@ -1260,7 +1349,7 @@ function registerArchive(env: BridgeEnv): void {
     },
   }))
 
-  env.ctx.tools.register(defineTool({
+  registerOne(env, defineTool({
     name: 'session_bridge_archived',
     description: 'List the session ids currently in the workspace registry archive set (hidden from groupings). Optionally resolve titles from the session log. The newest `limit` ids are returned (default 50, max 500) because the archive set grows without bound; `total` always reports the real size. Read-only.',
     parameters: {
